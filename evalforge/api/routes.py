@@ -79,11 +79,13 @@ async def get_health(request: Request) -> HealthResponse:
             timestamp=now_iso,
         )
 
-    status_str = "healthy" if pool_mgr.is_docker_available() else "degraded"
+    docker_avail = pool_mgr.is_docker_available()
+    has_img_fn = getattr(pool_mgr, "has_image", None)
+    images_ready = has_img_fn("python") if callable(has_img_fn) else True
+    status_str = "healthy" if (docker_avail and images_ready) else "degraded"
     warmed = getattr(pool_mgr, "available_count", 0)
     active = getattr(pool_mgr, "active_count", 0)
     pool_size = getattr(pool_mgr, "pool_size", 0)
-    docker_avail = pool_mgr.is_docker_available()
     return HealthResponse(
         status=status_str,
         pool_size=pool_size,
@@ -291,7 +293,9 @@ async def submit_evaluation(payload: SubmissionRequest, request: Request) -> Eva
         )
     else:
         # Step 2: Container Sandbox Execution
-        if pool_mgr is not None and pool_mgr.is_docker_available():
+        has_img_fn = getattr(pool_mgr, "has_image", None) if pool_mgr is not None else None
+        image_ready = has_img_fn(task.language) if callable(has_img_fn) else True
+        if pool_mgr is not None and pool_mgr.is_docker_available() and image_ready:
             try:
                 container = await pool_mgr.checkout(language=task.language)
                 try:

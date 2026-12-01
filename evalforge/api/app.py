@@ -49,11 +49,15 @@ async def lifespan(app: FastAPI):
         pool_manager = None
         try:
             pool_manager = SandboxPoolManager(settings=settings)
-            if pool_manager.is_docker_available():
+            if (
+                pool_manager.is_docker_available()
+                and pool_manager.has_image("python")
+                and pool_manager.has_image("cpp")
+            ):
                 await pool_manager.warmup()
                 logger.info("Sandbox pool warmed up successfully.")
             else:
-                logger.warning("Docker daemon is offline; pool manager initialized in degraded mode.")
+                logger.warning("Docker daemon or sandbox images unavailable; pool manager running in degraded mode.")
         except Exception as exc:
             logger.warning(f"Sandbox pool initialization failed: {exc}")
 
