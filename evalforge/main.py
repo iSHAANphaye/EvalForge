@@ -213,7 +213,11 @@ def run_command(
             except Exception:
                 pool_mgr = None
 
-            if pool_mgr is not None and pool_mgr.is_docker_available():
+            if (
+                pool_mgr is not None
+                and pool_mgr.is_docker_available()
+                and pool_mgr.has_image(task.language)
+            ):
                 async def _exec():
                     container = await pool_mgr.checkout(language=task.language)
                     try:
@@ -525,7 +529,7 @@ def benchmark_command(
                                 error_type=ErrorTypeEnum.CHEAT_DETECTED,
                             )
                             exec_hid = exec_vis
-                        elif docker_ready and pool_mgr is not None:
+                        elif docker_ready and pool_mgr is not None and pool_mgr.has_image(t.language):
                             try:
                                 exec_vis, exec_hid = asyncio.run(_eval_in_sandbox(t, candidate_code))
                             except Exception as exc:

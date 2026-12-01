@@ -88,6 +88,15 @@ class SandboxPoolManager:
         except Exception:
             return False
 
+    def has_image(self, language: str = "python") -> bool:
+        """Return True if the sandbox Docker image for the target language exists locally."""
+        try:
+            image = self._resolve_image(language.strip().lower())
+            self._client.images.get(image)
+            return True
+        except Exception:
+            return False
+
     def get_warm_count(self, language: str = "python") -> int:
         """Return the count of warm containers currently available for the given language."""
         norm_lang = language.strip().lower()

@@ -4,7 +4,7 @@ import uuid
 from unittest.mock import MagicMock
 
 import pytest
-from docker.errors import APIError, DockerException, NotFound
+from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 
 from evalforge.core.config import Settings
 from evalforge.core.exceptions import SandboxError, SandboxTimeoutError
@@ -373,6 +373,10 @@ async def test_api_compatibility_adapter_methods(mock_docker_client, test_settin
     """Verify checkout/checkin/warmup/cleanup and status properties work with real SandboxPoolManager."""
     manager = SandboxPoolManager(settings=test_settings, docker_client=mock_docker_client)
     assert manager.is_docker_available() is True
+    assert manager.has_image("python") is True
+    mock_docker_client.images.get.side_effect = ImageNotFound("missing")
+    assert manager.has_image("python") is False
+    mock_docker_client.images.get.side_effect = None
     assert manager.pool_size == 2
     assert manager.available_count == 0
     assert manager.active_count == 0
