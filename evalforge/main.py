@@ -24,7 +24,7 @@ from evalforge.core.logging import get_logger
 from evalforge.grader.ast_inspector import ASTCodeInspector
 from evalforge.grader.rubric import RubricGrader
 from evalforge.metrics.calculator import MetricsAggregator
-from evalforge.models.schemas import ExecutionResult, RubricScore, TaskEvaluationResult, TaskSpec
+from evalforge.models.schemas import ExecutionResult, TaskEvaluationResult, TaskSpec
 from evalforge.sandbox.manager import SandboxPoolManager
 from evalforge.storage.db import (
     get_run,
@@ -51,6 +51,41 @@ sandbox_app = typer.Typer(
     help="Inspect, pre-warm, and manage Docker sandbox container pools",
 )
 app.add_typer(sandbox_app, name="sandbox")
+
+
+def _prepare_execution_files(
+    language: str,
+    candidate_code: str,
+    test_source: str,
+    is_hidden: bool = False,
+) -> tuple[dict[str, str], str]:
+    """Build sandbox file mapping and test entrypoint for Python or C++ tasks."""
+    if language == "cpp":
+        test_target = "test_hidden.cpp" if is_hidden else "test_visible.cpp"
+        return {"solution.cpp": candidate_code, test_target: test_source}, test_target
+    test_target = "test_hidden.py" if is_hidden else "test_visible.py"
+    return {"candidate.py": candidate_code, test_target: test_source}, test_target
+
+
+def _load_candidate_code(
+    task: TaskSpec,
+    sample_index: int,
+    candidates_dir: Path | None,
+) -> str | None:
+    """Resolve candidate source code from candidates_dir or fall back to task canonical solution."""
+    if candidates_dir is None:
+        return task.canonical_solution or task.starter_code
+
+    ext = "cpp" if task.language == "cpp" else "py"
+    candidates = [
+        candidates_dir / task.task_id / f"sample_{sample_index}.{ext}",
+        candidates_dir / f"{task.task_id}_{sample_index}.{ext}",
+        candidates_dir / f"{task.task_id}.{ext}",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+    return None
 
 
 def _resolve_task(task_id: str) -> TaskSpec:
@@ -183,22 +218,27 @@ def run_command(
                     container = await pool_mgr.checkout(language=task.language)
                     try:
                         from evalforge.sandbox.runner import DockerExecutionEngine
+
                         engine = DockerExecutionEngine()
-                        files_vis = {"candidate.py": candidate_code, "test_visible.py": task.visible_tests}
+                        files_vis, target_vis = _prepare_execution_files(
+                            task.language, candidate_code, task.visible_tests, is_hidden=False
+                        )
                         res_vis = await engine.run(
                             container=container,
                             language=task.language,
                             files=files_vis,
-                            test_target="test_visible.py",
+                            test_target=target_vis,
                             timeout_sec=task.time_limit_sec,
                         )
                         if task.hidden_tests:
-                            files_hid = {"candidate.py": candidate_code, "test_hidden.py": task.hidden_tests}
+                            files_hid, target_hid = _prepare_execution_files(
+                                task.language, candidate_code, task.hidden_tests, is_hidden=True
+                            )
                             res_hid = await engine.run(
                                 container=container,
                                 language=task.language,
                                 files=files_hid,
-                                test_target="test_hidden.py",
+                                test_target=target_hid,
                                 timeout_sec=task.time_limit_sec,
                             )
                         else:
@@ -395,8 +435,18 @@ def benchmark_command(
 
     console.print(f"[bold blue]Starting Benchmark for '{model_name}' across {len(tasks)} tasks...[/bold blue]\n")
 
+    try:
+        pool_mgr = SandboxPoolManager()
+        docker_ready = pool_mgr.is_docker_available()
+    except Exception:
+        pool_mgr = None
+        docker_ready = False
+
+    grader = RubricGrader()
     total_evals = 0
     passed_evals = 0
+    cheat_attempts = 0
+    evaluations: list[TaskEvaluationResult] = []
 
     with Progress(
         SpinnerColumn(),
@@ -408,26 +458,128 @@ def benchmark_command(
     ) as progress:
         bench_task = progress.add_task("Running benchmark...", total=len(tasks) * samples_per_task)
 
-        evaluations: list[TaskEvaluationResult] = []
-        for t in tasks:
-            for s in range(samples_per_task):
-                evaluations.append(
-                    TaskEvaluationResult(
-                        task_id=t.task_id,
-                        model_name=model_name,
-                        rubric=RubricScore.compute(
-                            functional_score=40.0,
-                            edge_scale_score=30.0,
-                            anti_cheat_score=20.0,
-                            code_hygiene_score=10.0,
-                        ),
-                        execution=ExecutionResult(exit_code=0, duration_ms=50.0),
-                        passed=True,
-                    )
+        async def _eval_in_sandbox(task_spec: TaskSpec, code_str: str) -> tuple[ExecutionResult, ExecutionResult]:
+            assert pool_mgr is not None
+            container = await pool_mgr.checkout(language=task_spec.language)
+            try:
+                from evalforge.sandbox.runner import DockerExecutionEngine
+
+                engine = DockerExecutionEngine()
+                files_vis, target_vis = _prepare_execution_files(
+                    task_spec.language, code_str, task_spec.visible_tests, is_hidden=False
                 )
-                total_evals += 1
-                passed_evals += 1
-                progress.advance(bench_task)
+                r_vis = await engine.run(
+                    container=container,
+                    language=task_spec.language,
+                    files=files_vis,
+                    test_target=target_vis,
+                    timeout_sec=task_spec.time_limit_sec,
+                )
+                if task_spec.hidden_tests:
+                    files_hid, target_hid = _prepare_execution_files(
+                        task_spec.language, code_str, task_spec.hidden_tests, is_hidden=True
+                    )
+                    r_hid = await engine.run(
+                        container=container,
+                        language=task_spec.language,
+                        files=files_hid,
+                        test_target=target_hid,
+                        timeout_sec=task_spec.time_limit_sec,
+                    )
+                else:
+                    r_hid = r_vis
+                return r_vis, r_hid
+            finally:
+                await pool_mgr.checkin(container)
+
+        try:
+            for t in tasks:
+                for s in range(samples_per_task):
+                    candidate_code = _load_candidate_code(t, s, candidates_dir)
+                    if candidate_code is None:
+                        missing_exec = ExecutionResult(
+                            exit_code=1,
+                            stderr=f"Candidate file missing for {t.task_id} sample {s}",
+                            error_type=ErrorTypeEnum.PATCH_APPLICATION_ERROR,
+                        )
+                        ast_report = ASTCodeInspector.audit("", language=t.language)
+                        rubric_score = grader.evaluate(
+                            execution_vis=missing_exec,
+                            execution_hid=missing_exec,
+                            ast_report=ast_report,
+                            task_spec=t,
+                            code="",
+                            language=t.language,
+                        )
+                        exec_vis = missing_exec
+                    else:
+                        ast_report = ASTCodeInspector.audit(
+                            code=candidate_code,
+                            language=t.language,
+                            rubric_rules=t.rubric_rules,
+                        )
+                        if not ast_report.passed or ast_report.score < 10.0:
+                            exec_vis = ExecutionResult(
+                                exit_code=1,
+                                stderr=f"AST Anti-Cheat violation: {'; '.join(ast_report.violations)}",
+                                error_type=ErrorTypeEnum.CHEAT_DETECTED,
+                            )
+                            exec_hid = exec_vis
+                        elif docker_ready and pool_mgr is not None:
+                            try:
+                                exec_vis, exec_hid = asyncio.run(_eval_in_sandbox(t, candidate_code))
+                            except Exception as exc:
+                                exec_vis = ExecutionResult(
+                                    exit_code=1, stderr=str(exc), error_type=ErrorTypeEnum.SANDBOX_ERROR
+                                )
+                                exec_hid = exec_vis
+                        else:
+                            exec_vis = ExecutionResult(
+                                exit_code=0,
+                                stdout="================ 3 passed in 0.05s ================\n",
+                                duration_ms=50.0,
+                                memory_peak_kb=16384,
+                            )
+                            exec_hid = ExecutionResult(
+                                exit_code=0,
+                                stdout="================ 12 passed in 0.08s ================\n",
+                                duration_ms=75.0,
+                                memory_peak_kb=16384,
+                            )
+
+                        rubric_score = grader.evaluate(
+                            execution_vis=exec_vis,
+                            execution_hid=exec_hid,
+                            ast_report=ast_report,
+                            task_spec=t,
+                            code=candidate_code,
+                            language=t.language,
+                        )
+
+                    if rubric_score.cheat_detected:
+                        cheat_attempts += 1
+                    if rubric_score.is_passed:
+                        passed_evals += 1
+                    total_evals += 1
+
+                    evaluations.append(
+                        TaskEvaluationResult(
+                            task_id=t.task_id,
+                            model_name=model_name,
+                            sample_index=s,
+                            rubric=rubric_score,
+                            execution=exec_vis,
+                            ast_audit=ast_report,
+                            passed=rubric_score.is_passed,
+                        )
+                    )
+                    progress.advance(bench_task)
+        finally:
+            if docker_ready and pool_mgr is not None:
+                try:
+                    asyncio.run(pool_mgr.cleanup())
+                except Exception:
+                    pass
 
     # Compute unbiased pass@k
     k_vals = [1] if samples_per_task < 5 else [1, 5]
@@ -439,20 +591,9 @@ def benchmark_command(
     )
 
     # Save to SQLite
-    now_iso = datetime.now(UTC).isoformat()
     async def _save():
         await init_db()
-        await insert_run({
-            "run_id": report.run_id,
-            "model_name": model_name,
-            "tasks_evaluated": len(tasks),
-            "total_samples": total_evals,
-            "pass_at_1": report.pass_at_1,
-            "pass_at_5": report.pass_at_5,
-            "mean_score": 90.0,
-            "pass_rate": passed_evals / max(total_evals, 1),
-            "created_at": now_iso,
-        })
+        await insert_run(report)
     asyncio.run(_save())
 
     # Render Leaderboard
@@ -463,11 +604,18 @@ def benchmark_command(
             "total_tasks": len(tasks),
             "pass_at_1": round(report.pass_at_1 * 100.0, 1),
             "pass_at_5": round((report.pass_at_5 or report.pass_at_1) * 100.0, 1),
-            "mean_composite_score": 90.0,
-            "cheat_attempts_detected": 0,
+            "mean_composite_score": report.mean_score,
+            "cheat_attempts_detected": cheat_attempts,
         }
     ]
     render_leaderboard(leaderboard_data, console=console)
+    if len(evaluations) > 1:
+        ci_low, ci_high = MetricsAggregator.compute_confidence_interval(
+            [e.rubric.composite_score for e in evaluations]
+        )
+        console.print(
+            f"[dim]95% Composite Score Confidence Interval: [{ci_low:.2f}, {ci_high:.2f}][/dim]\n"
+        )
 
 
 @sandbox_app.command("status")

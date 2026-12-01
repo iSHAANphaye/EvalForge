@@ -656,3 +656,31 @@ def test_reexports():
 
     assert ImportedInspector is ASTCodeInspector
     assert ImportedVisitor is AntiCheatVisitor
+
+
+def test_audit_enforces_custom_rubric_rules():
+    """Verify ASTCodeInspector.audit enforces task-level banned_imports and complexity rules."""
+    code = "import json\ndef solve(x):\n    return json.dumps(x)\n"
+    report = ASTCodeInspector.audit(
+        code,
+        language="python",
+        rubric_rules={"banned_imports": ["json"]},
+    )
+    assert report.passed is False
+    assert report.score == 0.0
+    assert any("json" in v for v in report.violations)
+
+    complex_code = (
+        "def branchy(x):\n"
+        "    if x == 1: return 1\n"
+        "    if x == 2: return 2\n"
+        "    if x == 3: return 3\n"
+        "    return 0\n"
+    )
+    report_c = ASTCodeInspector.audit(
+        complex_code,
+        language="python",
+        rubric_rules={"max_cyclomatic_complexity": 2},
+    )
+    assert report_c.score == 10.0
+    assert any("EXCESSIVE_CYCLOMATIC_COMPLEXITY" in v for v in report_c.violations)

@@ -172,3 +172,26 @@ def test_cli_sandbox_status():
     assert result.exit_code == 0
     assert "Docker Daemon Status:" in result.stdout
     assert "Target Pool Size:" in result.stdout
+
+
+def test_cli_benchmark_with_candidates_dir_catches_cheats(tmp_path: Path):
+    """Verify benchmark with --candidates-dir genuinely evaluates code and flags cheats."""
+    cand_dir = tmp_path / "cands"
+    cand_dir.mkdir()
+    (cand_dir / "EF-PY-001.py").write_text("import subprocess\nsubprocess.run(['ls'])\n", encoding="utf-8")
+
+    result = runner.invoke(
+        app,
+        [
+            "benchmark",
+            "-m",
+            "bad-model",
+            "--candidates-dir",
+            str(cand_dir),
+            "--samples-per-task",
+            "1",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "bad-model" in result.stdout
+    assert "Disqualified" in result.stdout or "0.0%" in result.stdout

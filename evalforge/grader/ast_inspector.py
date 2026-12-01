@@ -241,10 +241,15 @@ def strip_cpp_comments(code: str) -> str:
 class AntiCheatVisitor(ast.NodeVisitor):
     """AST NodeVisitor that inspects Python source code for security violations and cheats."""
 
-    def __init__(self) -> None:
+    def __init__(self, extra_banned_modules: set[str] | frozenset[str] | None = None) -> None:
         self.violations: list[str] = []
         self.cheat_detected: bool = False
         self.sys_aliases: set[str] = {"sys"}
+        self.banned_modules: frozenset[str] = (
+            BANNED_MODULES | frozenset(m.split(".")[0] for m in extra_banned_modules if m)
+            if extra_banned_modules
+            else BANNED_MODULES
+        )
 
     def add_violation(self, message: str, is_cheat: bool = True) -> None:
         """Register a violation and optionally flag cheat_detected."""
@@ -262,7 +267,7 @@ class AntiCheatVisitor(ast.NodeVisitor):
                     self.sys_aliases.add(alias.asname)
                 else:
                     self.sys_aliases.add("sys")
-            elif root in BANNED_MODULES:
+            elif root in self.banned_modules:
                 self.add_violation(f"Banned module import: '{alias.name}'")
             elif root in FRAMEWORK_TAMPERING_NAMES:
                 self.add_violation(f"Test harness tampering: import of '{alias.name}'")
@@ -272,7 +277,7 @@ class AntiCheatVisitor(ast.NodeVisitor):
         """Flag banned from-imports, dangerous sys imports, and test harness imports."""
         module = node.module or ""
         root = module.split(".")[0] if module else ""
-        if root in BANNED_MODULES:
+        if root in self.banned_modules:
             self.add_violation(f"Banned module import: '{module}'")
         elif root in FRAMEWORK_TAMPERING_NAMES:
             self.add_violation(f"Test harness tampering: import from '{module}'")
@@ -386,7 +391,11 @@ class AntiCheatVisitor(ast.NodeVisitor):
 class ASTCodeInspector:
     """Static AST anti-cheat and security inspector for Python and C++ benchmark submissions."""
 
-    def inspect_python(self, code: str) -> ASTAuditReport:
+    def inspect_python(
+        self,
+        code: str,
+        rubric_rules: dict[str, Any] | None = None,
+    ) -> ASTAuditReport:
         """Inspect Python candidate code using AST parsing and visitor analysis."""
         try:
             tree = ast.parse(code)
@@ -399,7 +408,14 @@ class ASTCodeInspector:
                 cyclomatic_complexity=0,
             )
 
-        visitor = AntiCheatVisitor()
+        rules = rubric_rules or {}
+        extra_banned: set[str] = set()
+        for key in ("banned_imports", "disallowed_modules"):
+            raw = rules.get(key)
+            if isinstance(raw, (list, tuple, set, frozenset)):
+                extra_banned.update(str(m).strip() for m in raw if m)
+
+        visitor = AntiCheatVisitor(extra_banned_modules=extra_banned)
         visitor.visit(tree)
 
         # ---------------------------------------------------------------------
@@ -437,12 +453,13 @@ class ASTCodeInspector:
         # Cyclomatic Complexity Analysis
         # ---------------------------------------------------------------------
         complexity = compute_cyclomatic_complexity(tree)
+        max_complexity = int(rules.get("max_cyclomatic_complexity", 25))
         complexity_warning = False
-        if complexity > 25:
+        if complexity > max_complexity:
             complexity_warning = True
             visitor.add_violation(
                 f"EXCESSIVE_CYCLOMATIC_COMPLEXITY: McCabe complexity {complexity} "
-                "exceeds maximum threshold of 25",
+                f"exceeds maximum threshold of {max_complexity}",
                 is_cheat=False,
             )
 
@@ -497,11 +514,16 @@ class ASTCodeInspector:
             cyclomatic_complexity=0,
         )
 
-    def inspect(self, code: str, language: str = "python") -> ASTAuditReport:
+    def inspect(
+        self,
+        code: str,
+        language: str = "python",
+        rubric_rules: dict[str, Any] | None = None,
+    ) -> ASTAuditReport:
         """Unified dispatch method for code inspection across languages."""
         lang = language.strip().lower()
         if lang in ("python", "py"):
-            return self.inspect_python(code)
+            return self.inspect_python(code, rubric_rules=rubric_rules)
         if lang in ("cpp", "c++", "cxx"):
             return self.inspect_cpp(code)
         raise ValueError(f"Unsupported language for AST inspection: '{language}'")
@@ -515,5 +537,5 @@ class ASTCodeInspector:
     ) -> ASTAuditReport:
         """Convenience classmethod for running AST inspection."""
         inspector = cls()
-        return inspector.inspect(code, language=language)
+        return inspector.inspect(code, language=language, rubric_rules=rubric_rules)
 

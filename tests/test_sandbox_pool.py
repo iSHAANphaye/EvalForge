@@ -367,3 +367,29 @@ async def test_start_handles_spawn_failure(mock_docker_client, test_settings):
 
     with pytest.raises(SandboxError, match="Failed to pre-warm sandbox pool"):
         await manager.start()
+
+
+async def test_api_compatibility_adapter_methods(mock_docker_client, test_settings):
+    """Verify checkout/checkin/warmup/cleanup and status properties work with real SandboxPoolManager."""
+    manager = SandboxPoolManager(settings=test_settings, docker_client=mock_docker_client)
+    assert manager.is_docker_available() is True
+    assert manager.pool_size == 2
+    assert manager.available_count == 0
+    assert manager.active_count == 0
+
+    await manager.warmup()
+    assert manager.available_count == 4
+
+    c = await manager.checkout(language="cpp")
+    assert manager.active_count == 1
+    assert manager.available_count == 3
+
+    await manager.checkin(c)
+    assert manager.active_count == 0
+    c.remove.assert_called_once_with(force=True)
+
+    await manager.wait_replenishment()
+    assert manager.available_count == 4
+
+    await manager.cleanup()
+    assert manager.available_count == 0

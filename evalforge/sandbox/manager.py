@@ -46,6 +46,7 @@ class SandboxPoolManager:
         }
 
         self._all_containers: set[docker.models.containers.Container] = set()
+        self._leased_languages: dict[int, str] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self._started: bool = False
 
@@ -63,6 +64,29 @@ class SandboxPoolManager:
     def client(self) -> docker.DockerClient:
         """Return the underlying Docker client instance."""
         return self._client
+
+    @property
+    def pool_size(self) -> int:
+        """Return configured target pool size per language."""
+        return self.settings.docker_pool_size
+
+    @property
+    def available_count(self) -> int:
+        """Return total number of warm idle containers across all language pools."""
+        return sum(queue.qsize() for queue in self._pools.values())
+
+    @property
+    def active_count(self) -> int:
+        """Return number of containers currently checked out for execution."""
+        return len(self._leased_languages)
+
+    def is_docker_available(self) -> bool:
+        """Return True if the Docker daemon responds to ping, False otherwise."""
+        try:
+            self._client.ping()
+            return True
+        except Exception:
+            return False
 
     def get_warm_count(self, language: str = "python") -> int:
         """Return the count of warm containers currently available for the given language."""
@@ -212,7 +236,44 @@ class SandboxPoolManager:
             )
 
         self._all_containers.clear()
+        self._leased_languages.clear()
         logger.info("Sandbox pool stopped and warm containers cleaned up.")
+
+    async def warmup(self, languages: tuple[str, ...] | list[str] | None = None) -> None:
+        """Alias for start() to pre-warm sandbox container pools."""
+        await self.start(languages=languages)
+
+    async def cleanup(self) -> None:
+        """Alias for stop() to tear down all tracked sandbox containers."""
+        await self.stop()
+
+    async def checkout(
+        self,
+        language: str = "python",
+        timeout_sec: float | None = None,
+    ) -> docker.models.containers.Container:
+        """Check out a warm container (auto-starting target language pool if needed)."""
+        norm_lang = language.strip().lower()
+        if norm_lang not in self._pools:
+            raise SandboxError(
+                f"Unsupported language '{language}'. Supported languages: 'python', 'cpp'."
+            )
+        if not self._started and self._pools[norm_lang].empty():
+            await self.start(languages=[norm_lang])
+
+        container, _ = await self.acquire(language=norm_lang, timeout_sec=timeout_sec)
+        self._leased_languages[id(container)] = norm_lang
+        return container
+
+    async def checkin(
+        self,
+        container: docker.models.containers.Container,
+        language: str | None = None,
+    ) -> None:
+        """Destroy a checked-out container and trigger asynchronous replenishment."""
+        inferred_lang = self._leased_languages.pop(id(container), None)
+        target_lang = (language or inferred_lang or "python").strip().lower()
+        await self.release(container, language=target_lang)
 
     async def acquire(
         self,

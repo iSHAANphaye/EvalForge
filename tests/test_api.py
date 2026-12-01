@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from evalforge.api.app import create_app
 from evalforge.core.config import Settings
-from evalforge.models.schemas import TaskSpec
+from evalforge.models.schemas import ExecutionResult, TaskSpec
+from evalforge.sandbox.manager import SandboxPoolManager
 from evalforge.tasks.loader import TaskRegistry
 
 
@@ -225,3 +226,52 @@ def test_leaderboard_endpoint(client: TestClient):
     assert "updated_at" in data
     assert len(data["leaderboard"]) >= 1
     assert data["leaderboard"][0]["model_name"] == "claude-3-7-sonnet"
+
+
+def test_real_pool_manager_wired_through_api(mock_settings: Settings, test_task: TaskSpec):
+    """Verify FastAPI routes work against a real SandboxPoolManager (not just MagicMock)."""
+    mock_docker = MagicMock()
+    mock_docker.ping.return_value = True
+
+    def _spawn(**kwargs):
+        c = MagicMock()
+        c.id = "real_pool_c1"
+        c.labels = kwargs.get("labels", {})
+        return c
+
+    mock_docker.containers.run.side_effect = _spawn
+
+    pool_mgr = SandboxPoolManager(settings=mock_settings, docker_client=mock_docker)
+    app = create_app(mock_settings)
+    reg = TaskRegistry()
+    reg.register(test_task)
+    app.state.task_registry = reg
+    app.state.pool_manager = pool_mgr
+
+    mock_engine = MagicMock()
+    mock_engine.run = AsyncMock(
+        return_value=ExecutionResult(
+            exit_code=0,
+            stdout="3 passed in 0.02s",
+            duration_ms=20.0,
+            memory_peak_kb=8192,
+        )
+    )
+    app.state.execution_engine = mock_engine
+
+    with TestClient(app) as real_client:
+        h = real_client.get("/api/v1/health")
+        assert h.status_code == 200
+        assert h.json()["status"] == "healthy"
+        assert h.json()["pool_size"] == 2
+
+        resp = real_client.post(
+            "/api/v1/eval/run",
+            json={
+                "task_id": "EF-PY-001",
+                "model_name": "real-pool-model",
+                "candidate_code": "class TTLCache:\n    def get(self, k):\n        return None\n",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["rubric"]["composite_score"] >= 75.0
